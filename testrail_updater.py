@@ -55,23 +55,27 @@ import requests
 import urllib3
 from dotenv import load_dotenv
 
-urllib3.disable_warnings()
+# InsecureRequestWarning 만 억제 (config_loader.py 에서도 동일 설정)  [v2 개선 #9]
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # config_loader 참조 설정
 # Run_Creator/.env 를 먼저 로드한 뒤 config_loader import
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-_ROOT = Path(__file__).resolve().parent.parent   # Run_Creator 디렉터리
+_HERE = Path(__file__).resolve().parent          # v2 디렉터리  [v2 개선]
+_ROOT = _HERE.parent.parent.parent               # Run_Creator 디렉터리 (v2→tc_updater→Run_Creator)
 load_dotenv(_ROOT / ".env")                      # Run_Creator/.env 로드
 
-sys.path.insert(0, str(_ROOT))                   # config_loader.py 탐색 경로 추가
+sys.path.insert(0, str(_ROOT))                   # Run_Creator/config_loader.py 탐색 경로
+sys.path.insert(0, str(_HERE))                   # v2/config_loader.py 우선 사용  [v2 개선]
 
 try:
-    from config_loader import (   # ← 읽기 전용만 import
+    from config_loader import (   # v2: v2/config_loader.py 우선 사용
         BASE_URL,
         AUTH,
         PROJECT_ID,
-        api_get,                  # GET 래퍼
+        api_get,                  # GET 래퍼 (429·5xx retry·timeout 포함)  [v2 개선 #1·#2·#4·#5]
+        api_post,                 # POST 래퍼 (429 retry·timeout 포함)      [v2 개선 #1·#4·#5]
     )
 except (ValueError, ImportError) as _e:
     print(f"\n[ERROR] config_loader 로드 실패: {_e}")
@@ -121,20 +125,23 @@ def print_section_map(section_map: dict[str, int]) -> None:
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# 쓰기 전용 API 함수 (config_loader 미사용 — 본 파일 자체 구현)
+# TC 조회·쓰기 API 함수
+# v2: api_get / api_post 래퍼 통일 — 직접 requests 호출 제거  [v2 개선 #6]
+#     Session·429·timeout 효과 자동 적용
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-def _api_url(endpoint: str) -> str:
-    return f"{BASE_URL}/index.php?/api/v2/{endpoint}"
-
 
 def get_case(case_id: int) -> dict | None:
-    """기존 TC 조회. 404 → None."""
-    r = requests.get(_api_url(f"get_case/{case_id}"), auth=AUTH, verify=False)
-    if r.status_code == 404:
-        return None
-    if r.status_code != 200:
-        raise RuntimeError(f"get_case({case_id}) HTTP {r.status_code}: {r.text[:200]}")
-    return r.json()
+    """기존 TC 조회. 404 → None.
+
+    v2: raw requests.get → api_get() 래퍼 사용  [v2 개선 #6]
+        429·5xx retry·timeout 자동 적용
+    """
+    try:
+        return api_get(f"get_case/{case_id}")
+    except RuntimeError as e:
+        if "404" in str(e):
+            return None
+        raise
 
 
 def _bulk_fetch_existing(
@@ -241,11 +248,16 @@ def _bulk_fetch_existing(
 
 
 def update_case(case_id: int, payload: dict) -> dict:
-    """TC 업데이트."""
-    r = requests.post(_api_url(f"update_case/{case_id}"), auth=AUTH,
-                      json=payload, verify=False)
+    """TC 업데이트.
+
+    v2: raw requests.post → api_post() 래퍼 사용  [v2 개선 #3·#6]
+        429·timeout 자동 적용 / 실패 시 명시적 RuntimeError
+    """
+    r = api_post(f"update_case/{case_id}", payload)
     if r.status_code not in (200, 201):
-        raise RuntimeError(f"update_case({case_id}) HTTP {r.status_code}: {r.text[:200]}")
+        raise RuntimeError(
+            f"update_case({case_id}) HTTP {r.status_code}: {r.text[:200]}"
+        )
     return r.json()
 
 
@@ -261,16 +273,20 @@ def add_case(section_id: int, payload: dict, template_id: int = 6) -> dict:
     Notes:
         - refs=None (null) 로 전송 — empty string 대비 TestRail PHP 버그 우회율 높음
         - 기존 payload가 template_id 를 이미 포함한 경우 그 값이 우선
+
+    v2: raw requests.post → api_post() 래퍼 사용  [v2 개선 #3·#6]
+    ⚠️  5xx 자동 재시도 미적용: 중복 생성 방지 (api_post 설계 의도)
     """
     defaults: dict = {
         "template_id": template_id,
         "refs":        None,
     }
     body = {**defaults, **payload}   # payload 값 우선
-    r = requests.post(_api_url(f"add_case/{section_id}"), auth=AUTH,
-                      json=body, verify=False)
+    r = api_post(f"add_case/{section_id}", body)
     if r.status_code not in (200, 201):
-        raise RuntimeError(f"add_case(section={section_id}) HTTP {r.status_code}: {r.text[:200]}")
+        raise RuntimeError(
+            f"add_case(section={section_id}) HTTP {r.status_code}: {r.text[:200]}"
+        )
     return r.json()
 
 
@@ -600,7 +616,8 @@ def _text_to_html(val: str) -> str:
     전체 내용을 <p> 한 블록으로 감싸 줄바꿈이 사라지는 문제를 방지.
 
     변환 규칙:
-      - 이미 HTML(<...> 포함)이면 그대로 반환 (재변환 방지)
+      - 이미 표준 HTML 태그 포함 시 그대로 반환 (재변환 방지)
+        ※ <Handing lock_Fail> 같은 pseudo-tag 는 HTML로 간주하지 않음  [v2 Type-A 수정]
       - 모든 줄바꿈(\\n, \\n\\n 포함)을 단일 <br /> 로 변환 — 단일 <p> 블록
       - 빈 줄(\\n\\n)도 <br /> 로 처리하여 다중 <p> 생성 방지
         (다중 <p> 는 일부 TestRail 템플릿에서 태그가 그대로 노출되는 문제 발생)
@@ -609,11 +626,18 @@ def _text_to_html(val: str) -> str:
       "line1\\nline2\\n\\nline3"  → "<p>line1<br />line2<br />line3</p>\\n"
       "line1\\nline2"             → "<p>line1<br />line2</p>\\n"
       "single line"               → "<p>single line</p>\\n"
+      "1) <Handing lock_Fail>\\ntext" → "<p>1) <Handing lock_Fail><br />text</p>\\n"
     """
     if not val:
         return ""
-    # 이미 HTML이면 그대로 반환 (재변환 방지)
-    if "<" in val and ">" in val:
+    # 표준 HTML 태그 포함 여부로 재변환 방지 판단  [v2 Type-A 수정]
+    # 기존: "<" in val and ">" in val  → <Handing lock_Fail> 등 pseudo-tag 도 HTML 로 오인
+    # 개선: 실제 HTML 표준 태그(p, br, b, i, u, ul, li, span 등)가 있을 때만 HTML 로 간주
+    _HTML_TAG_RE = _re.compile(
+        r'</?(?:p|br|b|i|u|s|strong|em|ul|ol|li|span|div|table|tr|td|th|a|h[1-6])\b',
+        _re.IGNORECASE
+    )
+    if _HTML_TAG_RE.search(val):
         return val
     # \r\n 정규화 후 모든 줄을 단일 리스트로 수집
     lines = val.splitlines()
@@ -633,6 +657,9 @@ def _normalize_for_compare(val: str) -> str:
     """
     Option C — 비교용 최소 정규화. has_changed() 전용.
 
+    ▸ \xa0 → 일반 공백 변환  [v2 Type-B 수정]
+        TestRail 리치 텍스트 에디터가 연속 공백을 NBSP(\xa0)로 자동 변환하므로
+        비교 시 동일 문자로 취급해 false-positive UPDATE 방지
     ▸ \r\n → \n 변환
     ▸ 앞/뒤 빈 줄 제거 (TestRail 저장 시 추가되는 여분 개행 흡수)
     ▸ 줄 끝 공백 제거 (trailing space 차이 무시)
@@ -640,6 +667,7 @@ def _normalize_for_compare(val: str) -> str:
     """
     if not val:
         return ""
+    val = val.replace('\xa0', ' ')   # NBSP → 일반 공백  [v2 Type-B 수정]
     lines = val.splitlines()
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -823,22 +851,8 @@ class SyncResult:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 메인 동기화
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-def _detect_template_id() -> int | None:
-    """
-    프로젝트 내 임의의 기존 TC에서 template_id를 읽어 반환.
-    실패 시 None 반환 (add_case 기본값 2 사용).
-    """
-    try:
-        resp = api_get(f"get_cases/{PROJECT_ID}&limit=1")
-        cases = resp if isinstance(resp, list) else resp.get("cases", [])
-        if cases:
-            tid = cases[0].get("template_id")
-            if tid:
-                logging.info(f"기존 TC 기반 template_id 감지: {tid}")
-                return int(tid)
-    except Exception:
-        pass
-    return None
+# [v2 개선 #7] _detect_template_id() 삭제 — template_id=6 하드코딩으로 고정,
+#              호출부 0곳 확인 후 dead code 제거
 
 
 def _read_csv_rows(csv_path: Path) -> list[dict]:

@@ -41,9 +41,10 @@ import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_ROOT = _HERE.parent  # Run_Creator
+_ROOT = _HERE.parent.parent  # Run_Creator (v2→tc_updater→Run_Creator)  [v2 개선]
 
 sys.path.insert(0, str(_ROOT))
+sys.path.insert(0, str(_HERE))   # v2/config_loader.py 우선 사용  [v2 개선]
 
 from dotenv import load_dotenv
 load_dotenv(_ROOT / ".env")
